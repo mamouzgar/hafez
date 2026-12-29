@@ -11,6 +11,34 @@
 ##################################################
 # TRAJECTORY INFERENCE FUNCTIONS ##
 ##################################################
+
+#' Pick the consensus graph out of an ElPiGraph result list
+#'
+#' When nReps > 1, ElPiGraph fits nReps bootstrap replicates (each to a random
+#' ProbPoint fraction of the data) and then appends ONE extra graph built from
+#' all of them -- the consensus. It is the LAST element and is tagged
+#' ReplicaID == 0 and ProbPoint == 1. When nReps == 1 no consensus is appended
+#' and the single replicate carries ReplicaID == 1.
+#'
+#' Taking [[1]] therefore returns a subsample fit rather than the consensus
+#' whenever nReps > 1, which is the default. Select on ReplicaID == 0 rather
+#' than on position, so this stays correct if the return order ever changes,
+#' and fall back to the last element if the tag is absent.
+#'
+#' @keywords internal
+#' @noRd
+epg_consensus <- function(EPG_LIST) {
+     if (is.null(EPG_LIST) || !length(EPG_LIST)) {
+          stop('empty ElPiGraph result: no graph to select')
+     }
+     rid <- vapply(EPG_LIST, function(g) {
+          v <- g$ReplicaID
+          if (is.null(v) || !length(v)) NA_real_ else as.numeric(v)[1]
+     }, numeric(1))
+     idx <- if (any(rid == 0, na.rm = TRUE)) which(rid == 0)[1] else length(EPG_LIST)
+     EPG_LIST[[idx]]
+}
+
 ## TI_CIRCLE
 #' @description TI_CIRCLE
 #' @keywords internal
@@ -36,14 +64,17 @@ hafez_TI_circle = function(LM_DATA, FULL_DATA, FEATURES = paste0('PC',1:10), LAB
           verbose = verbose
      )
 
-     PartStruct <- ElPiGraph.R::PartitionData(X = OOS_DATA, NodePositions = CircleEPG.Boot[[length(CircleEPG.Boot)]]$NodePositions)
+     ## same selection rule as hafez_TI_LINEAR_BRANCH; previously this function
+     ## used [[length()]] while that one used [[1]], so the two disagreed.
+     CIRCLE_EPG <- epg_consensus(CircleEPG.Boot)
+     PartStruct <- ElPiGraph.R::PartitionData(X = OOS_DATA, NodePositions = CIRCLE_EPG$NodePositions)
      ProjStruct <- ElPiGraph.R::project_point_onto_graph(
           X = OOS_DATA,
-          NodePositions = CircleEPG.Boot[[length(CircleEPG.Boot)]]$NodePositions,
-          Edges = CircleEPG.Boot[[length(CircleEPG.Boot)]]$Edges$Edges,
+          NodePositions = CIRCLE_EPG$NodePositions,
+          Edges = CIRCLE_EPG$Edges$Edges,
           Partition = PartStruct$Partition
      )
-     Circle_Graph <- ElPiGraph.R::ConstructGraph(CircleEPG.Boot[[length(CircleEPG.Boot)]])
+     Circle_Graph <- ElPiGraph.R::ConstructGraph(CIRCLE_EPG)
      Circle_e2e <- ElPiGraph.R::GetSubGraph(Net = Circle_Graph, Structure = 'circle', Circular = TRUE)
      Root <- 1
      SelPaths <- Circle_e2e[sapply(Circle_e2e, function(x){any(x[c(1, length(x))] == Root)})]
@@ -105,7 +136,13 @@ hafez_TI_LINEAR_BRANCH = function(LM_DATA, FULL_DATA, FEATURES = paste0('PC',1:1
           )
      }
 
-     node.df = TreeEPG[[1]]$NodePositions %>% data.frame() %>%
+     ## With the default nReps = 5, TreeEPG holds 5 bootstrap replicates plus the
+     ## consensus. Indexing [[1]] here returned replicate 1, fitted to a random
+     ## ProbPoint (default 0.6) fraction of the landmarks -- a different graph
+     ## every call, and not the one the bootstrap was run to produce.
+     TREE_EPG <- epg_consensus(TreeEPG)
+
+     node.df = TREE_EPG$NodePositions %>% data.frame() %>%
           mutate(node = paste0(1:nrow(.)), path1 = factor(node))
 
      if (is.null(CC_PHASE_COLUMN)) {
@@ -124,9 +161,9 @@ hafez_TI_LINEAR_BRANCH = function(LM_DATA, FULL_DATA, FEATURES = paste0('PC',1:1
                guides(fill = guide_legend(override.aes = list(size = 5)))
      }
 
-     Tree_Graph <- ElPiGraph.R::ConstructGraph(TreeEPG[[1]])
+     Tree_Graph <- ElPiGraph.R::ConstructGraph(TREE_EPG)
      Tree_e2e <- ElPiGraph.R::GetSubGraph(Net = Tree_Graph, Structure = 'end2end')
-     NodeLabs <- 1:nrow(TreeEPG[[1]]$NodePositions)
+     NodeLabs <- 1:nrow(TREE_EPG$NodePositions)
 
      return(list(TreeEPG = TreeEPG, Tree_e2e = Tree_e2e, Tree_Graph = Tree_Graph,
                  NodeLabs = NodeLabs, LM_DATA = LM_DATA, node.df = node.df, plot = p.lineages))
@@ -148,15 +185,27 @@ hafez_lineages_from_root = function(COMPUTE_TI_OUTPUT, OOS_DATA, FEATURES, ROOT,
 
      node.df = COMPUTE_TI_OUTPUT[['node.df']]
      SelPaths <- Tree_e2e[sapply(Tree_e2e, function(x){any(x[c(1, length(x))] == ROOT)})]
+     ## Only paths that START or END at ROOT are kept, so an interior ROOT
+     ## leaves SelPaths empty and bind_cols() below silently returns a 0x0
+     ## data frame. Fail loudly instead, and say what the valid roots are.
+     if (length(SelPaths) == 0) {
+          .eps <- unique(unlist(lapply(Tree_e2e, function(p) as.numeric(names(p))[c(1, length(p))])))
+          stop("ROOT (", ROOT, ") is not an endpoint of any end2end path. ",
+               "Valid endpoints are: ", paste(sort(.eps), collapse = ", "))
+     }
      SelPaths <- lapply(SelPaths, function(x){
           if (x[1] == ROOT) return(x) else return(rev(x))
      })
 
-     PartStruct <- ElPiGraph.R::PartitionData(X = OOS_DATA_features, NodePositions = TreeEPG[[1]]$NodePositions)
+     ## Must be the SAME graph that Tree_Graph / Tree_e2e / node.df were built
+     ## from in hafez_TI_LINEAR_BRANCH, otherwise the projection is done against
+     ## different node positions than the path structure it is indexed by.
+     TREE_EPG <- epg_consensus(TreeEPG)
+     PartStruct <- ElPiGraph.R::PartitionData(X = OOS_DATA_features, NodePositions = TREE_EPG$NodePositions)
      ProjStruct <- ElPiGraph.R::project_point_onto_graph(
           X = OOS_DATA_features,
-          NodePositions = TreeEPG[[1]]$NodePositions,
-          Edges = TreeEPG[[1]]$Edges$Edges,
+          NodePositions = TREE_EPG$NodePositions,
+          Edges = TREE_EPG$Edges$Edges,
           Partition = PartStruct$Partition
      )
 
@@ -198,6 +247,11 @@ hafez_lineages_from_root = function(COMPUTE_TI_OUTPUT, OOS_DATA, FEATURES, ROOT,
 #' @export
 
 hafez_TI = function(FULL_DATA, LM_DATA=NULL, FEATURES, features_for_start_cell_id=NULL, return_pseudotime_only=TRUE,NumNodes=5,Lambda = 0.01, Mu = 0.01, nReps=30, ProbPoint = 1,MaxNumberOfIterations =30, branch_type = c('curve','tree','circle'),return_node_pos = FALSE, use_start_label=NULL, start_label_column_category = c(NULL), verbose =F){
+     ## branch_type defaults to the full choice vector; without match.arg() the
+     ## `if (branch_type == 'circle')` below sees a length-3 condition, which is
+     ## a hard error in R >= 4.2. match.arg() also gives partial matching and a
+     ## clear message for an invalid value.
+     branch_type <- match.arg(branch_type)
      START_TIME = Sys.time()
      FULL_DATA=FULL_DATA%>% ungroup()
      if (!is.null(LM_DATA)){
@@ -212,12 +266,15 @@ hafez_TI = function(FULL_DATA, LM_DATA=NULL, FEATURES, features_for_start_cell_i
 
           # LM data can be either a vector  of indexes or a dataframe
           if (is.vector(LM_DATA)) {
-               FULL_DATA_TRAIN = FULL_DATA[LM_DATA, ]
+               FULL_DATA_TRAIN = FULL_DATA[LM_DATA, , drop = FALSE]
           } else {
                ## if providing a pre-filtered training data
                FULL_DATA_TRAIN=LM_DATA %>% ungroup()
           }
-          if (nrow(LM_DATA) == 0){
+          ## check the RESOLVED training set, not LM_DATA: nrow() of an index
+          ## vector is NULL, so `if (nrow(LM_DATA) == 0)` was `if (logical(0))`
+          ## -- "argument is of length zero" -- on the documented vector path.
+          if (nrow(FULL_DATA_TRAIN) == 0){
                message('no landmarks found...check inputted index vector or dataframe. Returning NA')
                return(NA)
           }
@@ -301,10 +358,6 @@ hafez_TI = function(FULL_DATA, LM_DATA=NULL, FEATURES, features_for_start_cell_i
           #                                                                  drawAccuracyComplexity = FALSE, drawEnergy = FALSE)
 
 
-          ## closest node
-          CLOSEST_CELL_IDX = FULL_DATA_TRAIN %>% ungroup() %>%dplyr::select(any_of(features_for_start_cell_id)) %>% apply(.,1, mean) %>% which.min(.)
-          CLOSEST_CELL_ID = FULL_DATA_TRAIN$cell.id[CLOSEST_CELL_IDX]
-
           colnames(ELPIGRAPH_RES$node.df) = c(FEATURES, 'node','path1')
           node.pos= ELPIGRAPH_RES$node.df
 
@@ -313,11 +366,42 @@ hafez_TI = function(FULL_DATA, LM_DATA=NULL, FEATURES, features_for_start_cell_i
                my_start_label = FULL_DATA_TRAIN %>% dplyr::filter(!!sym(start_label_column_category[1]) == start_label_column_category[2]) %>% summarize_at(FEATURES, median)
                ELPIGRAPH_RES$node.df = ELPIGRAPH_RES$node.df %>% bind_rows(my_start_label)
           } else {
+               ## Pick the root from the cell with the lowest mean over
+               ## features_for_start_cell_id. This block used to run
+               ## unconditionally ABOVE the use_start_label branch; with the
+               ## default features_for_start_cell_id = NULL, any_of(NULL)
+               ## selects zero columns and CLOSEST_CELL_ID became character(0),
+               ## which then errored inside the filter() below.
+               if (is.null(features_for_start_cell_id)) {
+                    stop("no way to choose a root: supply `use_start_label` (with ",
+                         "`start_label_column_category`) or `features_for_start_cell_id`.")
+               }
+               missing_f <- setdiff(features_for_start_cell_id, colnames(FULL_DATA_TRAIN))
+               if (length(missing_f)) {
+                    stop("features_for_start_cell_id not found in the landmark data: ",
+                         paste(missing_f, collapse = ", "))
+               }
+               CLOSEST_CELL_IDX = FULL_DATA_TRAIN %>% ungroup() %>% dplyr::select(any_of(features_for_start_cell_id)) %>% apply(.,1, mean) %>% which.min(.)
+               CLOSEST_CELL_ID = FULL_DATA_TRAIN$cell.id[CLOSEST_CELL_IDX]
                ELPIGRAPH_RES$node.df = ELPIGRAPH_RES$node.df %>% bind_rows(FULL_DATA_TRAIN %>% dplyr::filter(cell.id == CLOSEST_CELL_ID) %>% dplyr::select(any_of(FEATURES)))
           }
 
 
-          START_NODE_ID = dist(ELPIGRAPH_RES$node.df %>% dplyr::select(any_of(FEATURES)),method = 'euclidean') %>% as.matrix() %>% .[1:nrow(.),ncol(.)] %>% .[.!=0] %>% .[which.min(.)] %>% names() %>% as.numeric()
+          ## The ROOT must be an END-POINT of an end2end path:
+          ## hafez_lineages_from_root() keeps only paths whose first or last
+          ## node equals ROOT, so an interior node selects no paths at all and
+          ## silently yields a 0x0 frame. Snap to the nearest ENDPOINT rather
+          ## than the nearest node of any kind. The appended start point is the
+          ## last row of node.df, hence the final column of the distance matrix.
+          endpoint_ids <- unique(unlist(lapply(ELPIGRAPH_RES$Tree_e2e,
+                                               function(p) as.numeric(names(p))[c(1, length(p))])))
+          endpoint_ids <- endpoint_ids[!is.na(endpoint_ids)]
+          if (length(endpoint_ids) == 0) {
+               stop("the fitted graph has no end2end paths, so no root endpoint can be chosen")
+          }
+          .dmat <- ELPIGRAPH_RES$node.df %>% dplyr::select(any_of(FEATURES)) %>%
+               dist(method = 'euclidean') %>% as.matrix()
+          START_NODE_ID <- endpoint_ids[which.min(.dmat[endpoint_ids, ncol(.dmat)])]
 
 
           ## select start node at S-phase

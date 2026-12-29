@@ -29,7 +29,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gfortran libcurl4-openssl-dev libssl-dev libxml2-dev \
             libglpk40 libglpk-dev libfontconfig1-dev libfreetype-dev \
-            libpng-dev libuv1-dev
+            libpng-dev libuv1-dev libjpeg-dev libtiff-dev \
+            libharfbuzz-dev libfribidi-dev
 
       # -- macOS system deps --------------------------------------------------
       - name: Install system dependencies (macOS)
