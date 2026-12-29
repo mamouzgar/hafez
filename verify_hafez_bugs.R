@@ -55,7 +55,7 @@ ok("invalid branch_type errors clearly", inherits(r, "try-error") &&
      grepl("should be one of", errmsg(r)), errmsg(r))
 
 # -----------------------------------------------------------------------------
-cat("\nBUG 1 -- ROOT must be an end2end ENDPOINT, not the nearest node\n")
+cat("\nBUG 1 -- any ROOT must give lineages, never a silent 0-column frame\n")
 # -----------------------------------------------------------------------------
 EPG <- runq(hafez:::hafez_TI_LINEAR_BRANCH(
   LM_DATA = df, FULL_DATA = df, FEATURES = F_, CC_PHASE_COLUMN = "gate",
@@ -70,8 +70,12 @@ if (!inherits(EPG, "try-error")) {
               paste(sort(eps), collapse = ","), interior))
 
   ri <- runq(hafez:::hafez_lineages_from_root(EPG, OOS_DATA = df, FEATURES = F_, ROOT = interior))
-  ok("interior ROOT now errors loudly", inherits(ri, "try-error") &&
-       grepl("not an endpoint", errmsg(ri)), errmsg(ri))
+  ## superseded: lineages are now root-to-leaf shortest paths, defined for
+  ## any root, so an interior ROOT returns one lineage per leaf
+  ok("interior ROOT returns one lineage per leaf", !inherits(ri, "try-error") &&
+       nrow(data.frame(ri)) == n && ncol(data.frame(ri)) == length(eps),
+     if (inherits(ri, "try-error")) errmsg(ri) else
+       sprintf("%d x %d", nrow(data.frame(ri)), ncol(data.frame(ri))))
 
   re <- runq(hafez:::hafez_lineages_from_root(EPG, OOS_DATA = df, FEATURES = F_, ROOT = eps[1]))
   ok("endpoint ROOT still returns pseudotime", !inherits(re, "try-error") &&

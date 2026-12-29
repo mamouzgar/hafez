@@ -170,32 +170,97 @@ hafez_TI_LINEAR_BRANCH = function(LM_DATA, FULL_DATA, FEATURES = paste0('PC',1:1
 }
 
 
+#' @description Choose the root node of a fitted ElPiGraph tree.
+#'
+#' Starts from the node nearest START_POINT, then:
+#' - a leaf is used as is;
+#' - a branch point (degree >= 3) is used as is: the start population sits
+#'   where fates diverge;
+#' - a degree-2 node is walked outward along each direction until a leaf or
+#'   a branch point is met. If a leaf is reached with no branch point in
+#'   between, the node lies on a terminal branch and the root is snapped to
+#'   that leaf (the nearer one to START_POINT, for a branch-free chain).
+#'   Snapping there moves zero pseudotime only within the start population.
+#'   If both directions hit branch points the node is truly interior and is
+#'   kept, since snapping would put zero at the end of some other branch.
+#' Warns when a snap moves the root more than MAX_SNAP_HOPS nodes.
+#' @return list(root, nearest, rule, hops)
+#' @keywords internal
+#' @noRd
+hafez_choose_root = function(GRAPH, NODE_POSITIONS, START_POINT, MAX_SNAP_HOPS = 2) {
+     NODE_POSITIONS <- as.matrix(NODE_POSITIONS)
+     START_POINT <- as.numeric(START_POINT)
+     if (length(START_POINT) != ncol(NODE_POSITIONS) || anyNA(START_POINT)) {
+          stop("start point has ", length(START_POINT), " finite coordinates; the graph nodes have ",
+               ncol(NODE_POSITIONS))
+     }
+     if (igraph::vcount(GRAPH) != nrow(NODE_POSITIONS)) {
+          stop("graph has ", igraph::vcount(GRAPH), " vertices but ", nrow(NODE_POSITIONS), " node positions")
+     }
+     d <- sqrt(colSums((t(NODE_POSITIONS) - START_POINT)^2))
+     nearest <- which.min(d)
+     deg <- igraph::degree(GRAPH)
+     out <- function(root, rule, hops) list(root = as.integer(root), nearest = as.integer(nearest),
+                                            rule = rule, hops = as.integer(hops))
+
+     if (deg[nearest] == 0) stop("node ", nearest, " nearest the start point is not connected to the graph")
+     if (deg[nearest] == 1) return(out(nearest, "leaf", 0))
+     if (deg[nearest] >= 3) return(out(nearest, "branch_point", 0))
+
+     ## degree 2: walk each way to the first node that is not degree 2
+     leaves <- integer(0); hops <- integer(0)
+     for (nb in as.integer(igraph::neighbors(GRAPH, nearest))) {
+          prev <- nearest; cur <- nb; h <- 1L
+          while (deg[cur] == 2 && h <= igraph::vcount(GRAPH)) {
+               nxt <- setdiff(as.integer(igraph::neighbors(GRAPH, cur)), prev)
+               prev <- cur; cur <- nxt[1]; h <- h + 1L
+          }
+          if (deg[cur] == 1) { leaves <- c(leaves, cur); hops <- c(hops, h) }
+     }
+     if (!length(leaves)) return(out(nearest, "interior", 0))
+
+     k <- which.min(d[leaves])
+     if (hops[k] > MAX_SNAP_HOPS) {
+          warning("root snapped ", hops[k], " nodes, from node ", nearest, " (nearest the start point) ",
+                  "to leaf ", leaves[k], ". If the start population is not near that end of the ",
+                  "branch, check the start point or NumNodes.", call. = FALSE)
+     }
+     out(leaves[k], "terminal_branch", hops[k])
+}
+
+
 #' @description hafez_lineages_from_root
+#'
+#' One lineage per leaf: the path from ROOT to that leaf. ROOT may be any
+#' node. For a leaf ROOT these are exactly the end2end paths that start at
+#' it, in the same order, so leaf-rooted results are unchanged.
 #' @keywords internal
 #' @noRd
 hafez_lineages_from_root = function(COMPUTE_TI_OUTPUT, OOS_DATA, FEATURES, ROOT, RETURN_OBJECTS = FALSE) {
-     Tree_e2e = COMPUTE_TI_OUTPUT[['Tree_e2e']]
      TreeEPG = COMPUTE_TI_OUTPUT[['TreeEPG']]
      Tree_Graph = COMPUTE_TI_OUTPUT[['Tree_Graph']]
-     NodeLabs = COMPUTE_TI_OUTPUT[['NodeLabs']]
-     LM_DATA = COMPUTE_TI_OUTPUT[['LM_DATA']]
 
-     LM_DATA_features = LM_DATA %>% ungroup() %>% dplyr::select(any_of(FEATURES)) %>% as.matrix()
      OOS_DATA_features = OOS_DATA %>% ungroup() %>% dplyr::select(any_of(FEATURES)) %>% as.matrix()
 
-     node.df = COMPUTE_TI_OUTPUT[['node.df']]
-     SelPaths <- Tree_e2e[sapply(Tree_e2e, function(x){any(x[c(1, length(x))] == ROOT)})]
-     ## Only paths that START or END at ROOT are kept, so an interior ROOT
-     ## leaves SelPaths empty and bind_cols() below silently returns a 0x0
-     ## data frame. Fail loudly instead, and say what the valid roots are.
-     if (length(SelPaths) == 0) {
-          .eps <- unique(unlist(lapply(Tree_e2e, function(p) as.numeric(names(p))[c(1, length(p))])))
-          stop("ROOT (", ROOT, ") is not an endpoint of any end2end path. ",
-               "Valid endpoints are: ", paste(sort(.eps), collapse = ", "))
+     if (length(ROOT) != 1 || is.na(ROOT) || !(ROOT %in% seq_len(igraph::vcount(Tree_Graph)))) {
+          stop("ROOT must be a single node id in 1..", igraph::vcount(Tree_Graph), "; got ",
+               paste(ROOT, collapse = ", "))
      }
-     SelPaths <- lapply(SelPaths, function(x){
-          if (x[1] == ROOT) return(x) else return(rev(x))
-     })
+     ROOT <- as.integer(ROOT)
+     targets <- setdiff(which(igraph::degree(Tree_Graph) == 1), ROOT)
+     if (!length(targets)) stop("the fitted graph has no leaves other than ROOT (", ROOT, ")")
+
+     SelPaths <- suppressWarnings(igraph::shortest_paths(Tree_Graph, from = ROOT, to = targets)$vpath)
+     ## an unreachable leaf gives an empty path; a 0-column result must never
+     ## pass silently, so drop those with a warning and stop if none are left
+     reached <- lengths(SelPaths) > 1
+     if (!any(reached)) stop("no leaf is reachable from ROOT (", ROOT, ")")
+     if (!all(reached)) {
+          warning("leaves not reachable from ROOT (", ROOT, ") were dropped: ",
+                  paste(targets[!reached], collapse = ", "), call. = FALSE)
+     }
+     SelPaths <- SelPaths[reached]
+     names(SelPaths) <- paste("Path", seq_along(SelPaths), sep = "_")
 
      ## Must be the SAME graph that Tree_Graph / Tree_e2e / node.df were built
      ## from in hafez_TI_LINEAR_BRANCH, otherwise the projection is done against
@@ -387,21 +452,21 @@ hafez_TI = function(FULL_DATA, LM_DATA=NULL, FEATURES, features_for_start_cell_i
           }
 
 
-          ## The ROOT must be an END-POINT of an end2end path:
-          ## hafez_lineages_from_root() keeps only paths whose first or last
-          ## node equals ROOT, so an interior node selects no paths at all and
-          ## silently yields a 0x0 frame. Snap to the nearest ENDPOINT rather
-          ## than the nearest node of any kind. The appended start point is the
-          ## last row of node.df, hence the final column of the distance matrix.
-          endpoint_ids <- unique(unlist(lapply(ELPIGRAPH_RES$Tree_e2e,
-                                               function(p) as.numeric(names(p))[c(1, length(p))])))
-          endpoint_ids <- endpoint_ids[!is.na(endpoint_ids)]
-          if (length(endpoint_ids) == 0) {
-               stop("the fitted graph has no end2end paths, so no root endpoint can be chosen")
-          }
-          .dmat <- ELPIGRAPH_RES$node.df %>% dplyr::select(any_of(FEATURES)) %>%
-               dist(method = 'euclidean') %>% as.matrix()
-          START_NODE_ID <- endpoint_ids[which.min(.dmat[endpoint_ids, ncol(.dmat)])]
+          ## Root rule (see hafez_choose_root): snap to the leaf only when the
+          ## nearest node is on a terminal branch; keep a branch point or a
+          ## truly interior node. The appended start point is the last row
+          ## of node.df; rows before it are the graph nodes, in vertex order.
+          .pos <- ELPIGRAPH_RES$node.df %>% dplyr::select(any_of(FEATURES)) %>% as.matrix()
+          .root <- hafez_choose_root(ELPIGRAPH_RES$Tree_Graph,
+                                     NODE_POSITIONS = .pos[-nrow(.pos), , drop = FALSE],
+                                     START_POINT = .pos[nrow(.pos), ])
+          START_NODE_ID <- .root$root
+          message('root: node ', START_NODE_ID, ' (', switch(.root$rule,
+               leaf = 'nearest node is a leaf',
+               branch_point = 'nearest node is a branch point; kept',
+               interior = 'nearest node is between branch points; kept',
+               terminal_branch = paste0('snapped ', .root$hops, ' node(s) from node ',
+                                        .root$nearest, ' along its terminal branch')), ')')
 
 
           ## select start node at S-phase
